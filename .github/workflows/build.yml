@@ -1,0 +1,77 @@
+# Сборка плагина под конкретную версию Elasticsearch + проверка анализаторов на живом ES.
+# Запуск: тег es-<версия> (git tag es-9.4.10 && git push --tags) или вручную (Actions → Run workflow).
+# Результат: релиз es-<версия> с zip плагина, sha256 и логом теста. Тест не прошёл — релиза нет.
+name: build
+
+on:
+  push:
+    tags: ['es-*']
+  workflow_dispatch:
+    inputs:
+      es_version:
+        description: 'Версия Elasticsearch, напр. 9.4.10'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Версия
+        run: |
+          V="${{ inputs.es_version }}"; [ -n "$V" ] || V="${GITHUB_REF_NAME#es-}"
+          echo "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "плохая версия: $V"; exit 1; }
+          echo "V=$V" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Сборка плагина
+        run: |
+          sed -i "0,/<version>[^<]*<\/version>/s//<version>$V<\/version>/; s#<elasticsearch.version>[^<]*</elasticsearch.version>#<elasticsearch.version>$V</elasticsearch.version>#" pom.xml
+          grep -nE "<version>$V</version>|<elasticsearch.version>$V<" pom.xml
+          mvn -B -q -DskipTests package
+          Z=target/releases/elasticsearch-analysis-morphology-$V.zip
+          unzip -l "$Z"
+          unzip -p "$Z" plugin-descriptor.properties | grep -E '^(version|elasticsearch.version|java.version)='
+          unzip -p "$Z" plugin-descriptor.properties | grep -qx "elasticsearch.version=$V"
+          echo "Z=$Z" >> "$GITHUB_ENV"
+
+      - name: Тестовый образ ES с плагинами
+        run: |
+          cp "$Z" ci/morph.zip
+          cat > ci/Dockerfile <<DF
+          FROM docker.elastic.co/elasticsearch/elasticsearch:$V
+          COPY morph.zip /tmp/morph.zip
+          RUN bin/elasticsearch-plugin install --batch file:///tmp/morph.zip && bin/elasticsearch-plugin install --batch analysis-icu
+          DF
+          docker build -q -t es-test ci
+          docker run -d --name es -p 127.0.0.1:9200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS="-Xms1g -Xmx1g" es-test
+          for i in $(seq 1 90); do curl -sf http://127.0.0.1:9200 >/dev/null && break; sleep 2; done
+          curl -s "http://127.0.0.1:9200/_cat/plugins?v"
+
+      - name: Тест анализаторов
+        run: |
+          bash ci/analyze-test.sh http://127.0.0.1:9200 | tee analyze-test.log
+          tail -1 analyze-test.log | grep -q 'FAIL=0'
+
+      - name: Лог ES при падении
+        if: failure()
+        run: docker logs es 2>&1 | tail -100 || true
+
+      - name: Релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$Z" .; f=$(basename "$Z"); sha256sum "$f" > "$f.sha256"; cat "$f.sha256"
+          gh release delete "es-$V" --yes 2>/dev/null || true   # пересборка той же версии — заменяем релиз, тег остаётся
+          gh release create "es-$V" --target "$GITHUB_SHA" --title "analysis-morphology для Elasticsearch $V" \
+            --notes "Собрано против org.elasticsearch:elasticsearch:$V, тест анализаторов пройден (лог приложен)." \
+            "$f" "$f.sha256" analyze-test.log
